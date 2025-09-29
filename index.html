@@ -2,230 +2,349 @@
 <html lang="ja">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>短形（矩形）検知デモ — OpenCV.js</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover" />
+  <title>AR ダイヤ探しゲーム</title>
   <style>
-    body { font-family: system-ui, -apple-system, "Hiragino Kaku Gothic ProN", "メイリオ", sans-serif; margin: 12px; }
-    #wrap { display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap; }
-    canvas { background:#222; max-width: 100%; height: auto; }
-    video { display:none; }
-    .controls { display:flex; flex-direction:column; gap:8px; min-width:220px; }
-    label { font-size:13px; color:#333; }
-    input[type=range] { width:100%; }
-    button { padding:8px 12px; }
-    .status { font-size:13px; color:#666; margin-top:8px; }
-    .overlay-info { font-size:12px; color:#444; margin-top:6px; }
+    html,body{height:100%;margin:0;background:#000;}
+    #container{position:fixed;inset:0;overflow:hidden;}
+    #ui {
+      position:fixed;left:12px;top:12px;z-index:3;color:#fff;font-family:system-ui, -apple-system, "Hiragino Kaku Gothic ProN", Meiryo, sans-serif;
+      text-shadow:0 1px 3px rgba(0,0,0,0.7);
+    }
+    .big-btn {
+      display:inline-block;padding:10px 14px;border-radius:10px;background:rgba(255,255,255,0.12);backdrop-filter:blur(6px);
+      cursor:pointer;border:1px solid rgba(255,255,255,0.08);
+    }
+    #startBtn{font-size:18px;}
+    #score {margin-left:12px;font-weight:700;}
+    #hint {
+      position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:3;
+      background:rgba(0,0,0,0.45);color:#fff;padding:8px 12px;border-radius:8px;font-size:14px;
+      max-width:90%;text-align:center;
+    }
+    #crosshair {
+      position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2;
+      pointer-events:none;font-size:28px;color:rgba(255,255,255,0.9);text-shadow:0 1px 3px rgba(0,0,0,0.7)
+    }
+    #message {
+      position:fixed;left:50%;top:40%;transform:translate(-50%,-50%);z-index:4;color:#fff;
+      background:rgba(0,0,0,0.6);padding:16px;border-radius:12px;font-size:20px;display:none;
+    }
+    /* レティクルの小さなガイド */
+    .reticle-dot {
+      position:absolute;width:18px;height:18px;border-radius:50%;border:2px solid #fff;opacity:0.9;
+      transform:translate(-50%,-50%);pointer-events:none;mix-blend-mode:screen;
+    }
+    /* 簡単なレスポンシブ調整 */
+    @media (min-width:720px){ #startBtn{font-size:20px;padding:12px 16px;} }
   </style>
 </head>
 <body>
-  <h1>短形（矩形）検知デモ</h1>
-  <p>カメラ映像からリアルタイムに矩形を検出します。OpenCV.js を使用。検出感度はスライダーで調整してください。</p>
+  <div id="container"></div>
 
-  <div id="wrap">
-    <div>
-      <canvas id="viewCanvas"></canvas>
-      <div class="overlay-info">検出された四角形は赤線で表示されます。</div>
-    </div>
-
-    <div class="controls">
-      <button id="btnStart">カメラ開始</button>
-      <button id="btnStop" disabled>停止</button>
-      <label>最小検出面積 (px<sup>2</sup>)： <span id="minAreaLabel">15000</span></label>
-      <input id="minArea" type="range" min="1000" max="200000" step="500" value="15000">
-      <label>近似精度 (epsilon の割合)： <span id="epsLabel">0.01</span></label>
-      <input id="epsRange" type="range" min="1" max="30" step="1" value="1">
-      <div class="status" id="status">OpenCVロード待ち...</div>
-      <div class="status" id="fps">FPS: -</div>
-    </div>
+  <div id="ui">
+    <span id="startBtn" class="big-btn">▶ 開始</span>
+    <span id="score">見つけた: 0 / 5</span>
   </div>
 
-  <video id="video" playsinline autoplay></video>
-  <canvas id="offscreen" style="display:none"></canvas>
+  <div id="crosshair">＋</div>
+  <div id="hint">「開始」を押して、部屋をゆっくり見回してください。レティクルが表示されたらカメラを動かして環境をスキャンします。スキャン完了後、ダイヤが隠れます。</div>
+  <div id="message"></div>
 
-  <script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+  <!-- three.js モジュールと ARButton -->
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.158.0/build/three.module.js';
+    import { ARButton } from 'https://unpkg.com/three@0.158.0/examples/jsm/webxr/ARButton.js';
 
-  <script>
-  (function(){
-    const video = document.getElementById('video');
-    const offscreen = document.getElementById('offscreen');
-    const viewCanvas = document.getElementById('viewCanvas');
-    const statusEl = document.getElementById('status');
-    const fpsEl = document.getElementById('fps');
+    // --- DOM ---
+    const container = document.getElementById('container');
+    const startBtn = document.getElementById('startBtn');
+    const scoreLabel = document.getElementById('score');
+    const hint = document.getElementById('hint');
+    const message = document.getElementById('message');
 
-    const btnStart = document.getElementById('btnStart');
-    const btnStop = document.getElementById('btnStop');
-    const minAreaInput = document.getElementById('minArea');
-    const minAreaLabel = document.getElementById('minAreaLabel');
-    const epsRange = document.getElementById('epsRange');
-    const epsLabel = document.getElementById('epsLabel');
+    // --- THREE 基本 ---
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera();
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.xr.enabled = true;
+    container.appendChild(renderer.domElement);
 
-    let stream = null;
-    let running = false;
-    let lastTime = performance.now();
-    let frameCount = 0;
+    // ライト
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.0);
+    scene.add(hemi);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+    dir.position.set(0.5, 1, 0.2);
+    scene.add(dir);
 
-    function onOpenCvReady() {
-      statusEl.textContent = 'OpenCVロード完了';
+    // レティクル（平面検出位置を示す）
+    const reticle = new THREE.Mesh(
+      new THREE.RingGeometry(0.06, 0.09, 32).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0xffffff, opacity: 0.9, transparent: true })
+    );
+    reticle.matrixAutoUpdate = false;
+    reticle.visible = false;
+    scene.add(reticle);
+
+    // ダイヤ群を入れるグループ
+    const diamonds = new THREE.Group();
+    scene.add(diamonds);
+
+    // Raycaster（タップや照準での判定用）
+    const raycaster = new THREE.Raycaster();
+    const tapPosition = new THREE.Vector2();
+
+    // ゲーム設定
+    const TOTAL_DIAMONDS = 5;
+    let collected = 0;
+
+    // 音（簡易）
+    const audioCtx = (window.AudioContext || window.webkitAudioContext) ? new (window.AudioContext || window.webkitAudioContext)() : null;
+    function playBeep(freq=880, dur=0.08) {
+      if (!audioCtx) return;
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(freq, audioCtx.currentTime);
+      g.gain.setValueAtTime(0.0001, audioCtx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.2, audioCtx.currentTime + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start();
+      o.stop(audioCtx.currentTime + dur + 0.02);
     }
 
-    if (typeof cv === 'undefined') {
-      statusEl.textContent = 'OpenCV.js 読み込み中...';
-      window.cv = window.cv || {};
-      const waitForCV = setInterval(() => {
-        if (window.cv && window.cv.getBuildInformation) {
-          clearInterval(waitForCV);
-          onOpenCvReady();
-        }
-      }, 200);
-    } else {
-      if (cv['onRuntimeInitialized']) {
-        cv['onRuntimeInitialized'] = onOpenCvReady;
-      } else {
-        onOpenCvReady();
-      }
-    }
-
-    btnStart.addEventListener('click', startCamera);
-    btnStop.addEventListener('click', stopCamera);
-    minAreaInput.addEventListener('input', () => {
-      minAreaLabel.textContent = minAreaInput.value;
-    });
-    epsRange.addEventListener('input', () => {
-      epsLabel.textContent = (epsRange.value / 100).toFixed(3);
-    });
-
-    async function startCamera(){
-      if (running) return;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
-        video.srcObject = stream;
-        await video.play();
-      } catch (err) {
-        statusEl.textContent = 'カメラ起動エラー: ' + err.message;
-        return;
-      }
-
-      offscreen.width = viewCanvas.width = video.videoWidth || 640;
-      offscreen.height = viewCanvas.height = video.videoHeight || 480;
-
-      running = true;
-      btnStart.disabled = true;
-      btnStop.disabled = false;
-      statusEl.textContent = '検出中...';
-
-      const waitForCvInit = () => new Promise(resolve => {
-        if (window.cv && window.cv.getBuildInformation) resolve();
-        else {
-          const iv = setInterval(() => {
-            if (window.cv && window.cv.getBuildInformation) { clearInterval(iv); resolve(); }
-          }, 200);
-        }
+    // ダイヤ作成（八面体っぽく）
+    function createDiamondMesh() {
+      const g = new THREE.OctahedronGeometry(0.08, 0);
+      const m = new THREE.MeshStandardMaterial({
+        color: 0x44ccff,
+        metalness: 0.6,
+        roughness: 0.15,
+        emissive: 0x113344,
+        emissiveIntensity: 0.8
       });
-      await waitForCvInit();
-
-      requestAnimationFrame(tick);
+      const mesh = new THREE.Mesh(g, m);
+      mesh.userData = { collectible: true };
+      return mesh;
     }
 
-    function stopCamera(){
-      running = false;
-      btnStart.disabled = false;
-      btnStop.disabled = true;
-      statusEl.textContent = '停止';
-      if (stream) {
-        stream.getTracks().forEach(t => t.stop());
-        stream = null;
+    // 配置（レティクル位置を基準にランダムに隠す）
+    function placeDiamondsAt(reticlePose, count = TOTAL_DIAMONDS) {
+      diamonds.clear();
+      const basePos = new THREE.Vector3().setFromMatrixPosition(reticlePose.matrix);
+      for (let i=0;i<count;i++){
+        const d = createDiamondMesh();
+        // ランダムな円柱状オフセット (0.6〜2.2m)
+        const r = 0.6 + Math.random() * 1.6;
+        const theta = Math.random() * Math.PI * 2;
+        const y = -0.2 + Math.random() * 1.0; // 少し上下にばらつき
+        const pos = new THREE.Vector3(basePos.x + Math.cos(theta)*r, basePos.y + y, basePos.z + Math.sin(theta)*r);
+        d.position.copy(pos);
+        d.lookAt(camera.position);
+        d.userData.id = `d${i}_${Date.now()}`;
+        diamonds.add(d);
+      }
+      // ちょっとだけアニメーション用に毎メッシュに offset を入れる
+      diamonds.children.forEach((m, idx)=> m.userData.offset = Math.random() * Math.PI * 2);
+    }
+
+    // 照準で当たったか判定して収集
+    function tryCollectFromScreenPoint(x, y) {
+      // x,y are client coords
+      tapPosition.x = (x / window.innerWidth) * 2 - 1;
+      tapPosition.y = - (y / window.innerHeight) * 2 + 1;
+      raycaster.setFromCamera(tapPosition, camera);
+
+      const intersects = raycaster.intersectObjects(diamonds.children, true);
+      if (intersects.length > 0) {
+        const mesh = intersects[0].object;
+        if (mesh.userData && mesh.userData.collectible) {
+          // collect
+          mesh.userData.collectible = false;
+          // 簡単なエフェクト（拡大して消す）
+          const ttl = 350;
+          const startScale = mesh.scale.clone();
+          const start = performance.now();
+          function animatePop(t){
+            const p = (t - start) / ttl;
+            if (p >= 1) {
+              diamonds.remove(mesh);
+              collected++;
+              scoreLabel.textContent = `見つけた: ${collected} / ${TOTAL_DIAMONDS}`;
+              playBeep(1200, 0.06);
+              if (collected >= TOTAL_DIAMONDS) {
+                showMessage("全部見つけた！🎉");
+              }
+              return;
+            }
+            const s = 1 + p * 2.0;
+            mesh.scale.setScalar(s);
+            requestAnimationFrame(animatePop);
+          }
+          requestAnimationFrame(animatePop);
+        }
       }
     }
 
-    function tick(){
-      if (!running) return;
+    function showMessage(text, timeout = 4000) {
+      message.style.display = 'block';
+      message.textContent = text;
+      setTimeout(()=> { message.style.display = 'none'; }, timeout);
+    }
 
-      const now = performance.now();
-      frameCount++;
-      if (now - lastTime >= 1000) {
-        fpsEl.textContent = 'FPS: ' + Math.round((frameCount*1000) / (now - lastTime));
-        frameCount = 0;
-        lastTime = now;
+    // --- WebXR Hit test setup ---
+    let hitTestSource = null;
+    let localReferenceSpace = null;
+    let session = null;
+    let placed = false;
+
+    function onSessionStarted(_session) {
+      session = _session;
+      renderer.xr.setSession(_session);
+
+      // request reference space for hit-test
+      session.requestReferenceSpace('viewer').then((refSpace) => {
+        return session.requestHitTestSource({ space: refSpace });
+      }).then((source) => {
+        hitTestSource = source;
+      });
+
+      session.requestReferenceSpace('local').then((ref) => {
+        localReferenceSpace = ref;
+      });
+
+      // reset state
+      placed = false;
+      collected = 0;
+      scoreLabel.textContent = `見つけた: ${collected} / ${TOTAL_DIAMONDS}`;
+      hint.textContent = 'レティクルを探しています... カメラをゆっくり動かしてください。';
+
+      // add touch listener for collect
+      renderer.domElement.addEventListener('click', onCanvasClick);
+      renderer.domElement.addEventListener('touchstart', onTouchStart);
+    }
+
+    function onSessionEnded() {
+      if (hitTestSource) {
+        hitTestSource.cancel();
+        hitTestSource = null;
       }
+      session = null;
+      renderer.domElement.removeEventListener('click', onCanvasClick);
+      renderer.domElement.removeEventListener('touchstart', onTouchStart);
+      reticle.visible = false;
+      diamonds.clear();
+      hint.textContent = '「開始」を押して、部屋をゆっくり見回してください。';
+    }
 
-      const buffCtx = offscreen.getContext('2d');
-      buffCtx.drawImage(video, 0, 0, offscreen.width, offscreen.height);
+    function onCanvasClick(evt) {
+      // クリック座標で収集を試みる
+      const x = evt.clientX;
+      const y = evt.clientY;
+      tryCollectFromScreenPoint(x, y);
+    }
+    function onTouchStart(evt) {
+      if (evt.touches && evt.touches.length > 0) {
+        const t = evt.touches[0];
+        tryCollectFromScreenPoint(t.clientX, t.clientY);
+      }
+    }
 
+    // ARButton を使って開始
+    const arButton = ARButton.createButton(renderer, { requiredFeatures: ['hit-test'] });
+    // 非表示にして自前の開始ボタンを使う（ただしサポート確認は ARButton で行う）
+    arButton.style.display = 'none';
+    document.body.appendChild(arButton);
+
+    // startBtn クリックで AR セッション開始
+    startBtn.addEventListener('click', async () => {
+      // ブラウザに WebXR があるかを確認して、AR セッションを要求
       try {
-        const src = cv.imread(offscreen);
-        const gray = new cv.Mat();
-        cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+        // trigger audio context on first interaction (iOS/Chrome の制限回避)
+        if (audioCtx && audioCtx.state === 'suspended') { audioCtx.resume(); }
 
-        const blur = new cv.Mat();
-        const ksize = new cv.Size(5,5);
-        cv.GaussianBlur(gray, blur, ksize, 0);
-
-        const thresh = new cv.Mat();
-        cv.threshold(blur, thresh, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-
-        const contours = new cv.MatVector();
-        const hierarchy = new cv.Mat();
-        cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
-
-        const display = src.clone();
-
-        const minArea = Number(minAreaInput.value);
-        const epsRatio = Number(epsRange.value) / 100.0;
-
-        for (let i = 0; i < contours.size(); i++) {
-          const cnt = contours.get(i);
-          const area = cv.contourArea(cnt, false);
-          if (area < minArea) {
-            cnt.delete();
-            continue;
-          }
-
-          const peri = cv.arcLength(cnt, true);
-          const approx = new cv.Mat();
-          cv.approxPolyDP(cnt, approx, epsRatio * peri, true);
-
-          // ★緑線は削除 → 四角形のときだけ赤で描画
-          if (approx.rows === 4 && approx.cols === 1) {
-            const pts = [];
-            for (let j = 0; j < 4; j++) {
-              const x = approx.intAt(j, 0);
-              const y = approx.intAt(j, 1);
-              pts.push({x, y});
-            }
-            for (let k = 0; k < 4; k++) {
-              const p1 = pts[k];
-              const p2 = pts[(k+1)%4];
-              cv.line(display, new cv.Point(p1.x, p1.y), new cv.Point(p2.x, p2.y), new cv.Scalar(255,0,0,255), 4);
-            }
-          }
-
-          approx.delete();
-          cnt.delete();
+        const supported = navigator.xr && await navigator.xr.isSessionSupported('immersive-ar');
+        if (!supported) {
+          showMessage('この端末/ブラウザは WebXR AR に対応していません。対応ブラウザ（Chromeなど）でHTTPS下でお試しください。', 6000);
+          return;
         }
 
-        cv.imshow(viewCanvas, display);
+        // 要求して開始（WebXR が requiredFeatures: ['hit-test'] を必要とする）
+        const _session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['hit-test', 'local-floor'] });
+        onSessionStarted(_session);
+        _session.addEventListener('end', onSessionEnded);
+        // renderer.xr.setSession(_session) は onSessionStarted で呼ぶ
 
-        display.delete();
-        gray.delete();
-        blur.delete();
-        thresh.delete();
-        contours.delete();
-        hierarchy.delete();
-        src.delete();
       } catch (e) {
-        statusEl.textContent = '処理エラー: ' + e;
         console.error(e);
-      }
-
-      requestAnimationFrame(tick);
-    }
-
-    window.addEventListener('beforeunload', () => {
-      if (stream) {
-        stream.getTracks().forEach(t => t.stop());
+        showMessage('ARセッションの開始に失敗しました。コンソールを確認してください。', 4000);
       }
     });
-  })();
+
+    // アニメーションループ：hit-test を用いてレティクル更新、配置処理、ダイヤのアニメ
+    renderer.setAnimationLoop(function (timestamp, frame) {
+      if (frame && hitTestSource && localReferenceSpace) {
+        const hitTestResults = frame.getHitTestResults(hitTestSource);
+        if (hitTestResults.length > 0) {
+          const hit = hitTestResults[0];
+          const pose = hit.getPose(localReferenceSpace);
+          if (pose) {
+            // reticle を pose に合わせる
+            reticle.visible = true;
+            reticle.matrix.fromArray(pose.transform.matrix);
+            // 初回スキャンで配置する（レティクルが安定したら）
+            if (!placed) {
+              // 少し余裕を見てレティクルが見えてから 1.2 秒後に配置（ユーザーがスキャンし終えたと想定）
+              if (!reticle.userData.seenSince) reticle.userData.seenSince = performance.now();
+              if (performance.now() - reticle.userData.seenSince > 1200) {
+                // 配置
+                placeDiamondsAt(reticle);
+                placed = true;
+                hint.textContent = 'ダイヤを隠しました！画面の＋を使って探してね。見つけたらタップで回収。';
+                playBeep(1000, 0.05);
+              }
+            }
+          }
+        } else {
+          reticle.visible = false;
+        }
+      }
+
+      // ダイヤの簡易アニメーション（回転・上下）
+      const t = performance.now() / 1000;
+      diamonds.children.forEach((d, i) => {
+        d.rotation.y += 0.02 + 0.01 * i;
+        d.position.y += Math.sin(t + d.userData.offset) * 0.0025;
+      });
+
+      renderer.render(scene, camera);
+    });
+
+    // ウィンドウリサイズ対応
+    window.addEventListener('resize', () => {
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+    });
+
+    // 初期 UI 修飾：画面中央タッチで視点収集もできると示す
+    hint.textContent = '「開始」を押して、部屋をゆっくり見回してください。';
+
+    // 注意喚起（サポートされていない環境向け）
+    (async function checkSupport(){
+      if (!navigator.xr) {
+        // 非対応
+        hint.textContent = 'このブラウザは WebXR に未対応です（または権限がありません）。対応端末で HTTPS 接続でお試しください。';
+      } else {
+        const supported = await navigator.xr.isSessionSupported('immersive-ar').catch(()=>false);
+        if (!supported) {
+          hint.textContent = '端末/ブラウザは AR（WebXR）をサポートしていません。';
+        }
+      }
+    })();
   </script>
 </body>
 </html>
