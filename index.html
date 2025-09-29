@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>短形（矩形）検知デモ — OpenCV.js</title>
+  <style>
+    body { font-family: system-ui, -apple-system, "Hiragino Kaku Gothic ProN", "メイリオ", sans-serif; margin: 12px; }
+    #wrap { display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap; }
+    canvas { background:#222; max-width: 100%; height: auto; }
+    video { display:none; }
+    .controls { display:flex; flex-direction:column; gap:8px; min-width:220px; }
+    label { font-size:13px; color:#333; }
+    input[type=range] { width:100%; }
+    button { padding:8px 12px; }
+    .status { font-size:13px; color:#666; margin-top:8px; }
+    .overlay-info { font-size:12px; color:#444; margin-top:6px; }
+  </style>
+</head>
+<body>
+  <h1>短形（矩形）検知デモ</h1>
+  <p>カメラ映像からリアルタイムに矩形を検出します。OpenCV.js を使用。検出感度はスライダーで調整してください。</p>
+
+  <div id="wrap">
+    <div>
+      <canvas id="viewCanvas"></canvas>
+      <div class="overlay-info">検出された四角形は赤線で表示されます。</div>
+    </div>
+
+    <div class="controls">
+      <button id="btnStart">カメラ開始</button>
+      <button id="btnStop" disabled>停止</button>
+      <label>最小検出面積 (px<sup>2</sup>)： <span id="minAreaLabel">15000</span></label>
+      <input id="minArea" type="range" min="1000" max="200000" step="500" value="15000">
+      <label>近似精度 (epsilon の割合)： <span id="epsLabel">0.01</span></label>
+      <input id="epsRange" type="range" min="1" max="30" step="1" value="1">
+      <div class="status" id="status">OpenCVロード待ち...</div>
+      <div class="status" id="fps">FPS: -</div>
+    </div>
+  </div>
+
+  <video id="video" playsinline autoplay></video>
+  <canvas id="offscreen" style="display:none"></canvas>
+
+  <script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+
+  <script>
+  (function(){
+    const video = document.getElementById('video');
+    const offscreen = document.getElementById('offscreen');
+    const viewCanvas = document.getElementById('viewCanvas');
+    const statusEl = document.getElementById('status');
+    const fpsEl = document.getElementById('fps');
+
+    const btnStart = document.getElementById('btnStart');
+    const btnStop = document.getElementById('btnStop');
+    const minAreaInput = document.getElementById('minArea');
+    const minAreaLabel = document.getElementById('minAreaLabel');
+    const epsRange = document.getElementById('epsRange');
+    const epsLabel = document.getElementById('epsLabel');
+
+    let stream = null;
+    let running = false;
+    let lastTime = performance.now();
+    let frameCount = 0;
+
+    function onOpenCvReady() {
+      statusEl.textContent = 'OpenCVロード完了';
+    }
+
+    if (typeof cv === 'undefined') {
+      statusEl.textContent = 'OpenCV.js 読み込み中...';
+      window.cv = window.cv || {};
+      const waitForCV = setInterval(() => {
+        if (window.cv && window.cv.getBuildInformation) {
+          clearInterval(waitForCV);
+          onOpenCvReady();
+        }
+      }, 200);
+    } else {
+      if (cv['onRuntimeInitialized']) {
+        cv['onRuntimeInitialized'] = onOpenCvReady;
+      } else {
+        onOpenCvReady();
+      }
+    }
+
+    btnStart.addEventListener('click', startCamera);
+    btnStop.addEventListener('click', stopCamera);
+    minAreaInput.addEventListener('input', () => {
+      minAreaLabel.textContent = minAreaInput.value;
+    });
+    epsRange.addEventListener('input', () => {
+      epsLabel.textContent = (epsRange.value / 100).toFixed(3);
+    });
+
+    async function startCamera(){
+      if (running) return;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+        video.srcObject = stream;
+        await video.play();
+      } catch (err) {
+        statusEl.textContent = 'カメラ起動エラー: ' + err.message;
+        return;
+      }
+
+      offscreen.width = viewCanvas.width = video.videoWidth || 640;
+      offscreen.height = viewCanvas.height = video.videoHeight || 480;
+
+      running = true;
+      btnStart.disabled = true;
+      btnStop.disabled = false;
+      statusEl.textContent = '検出中...';
+
+      const waitForCvInit = () => new Promise(resolve => {
+        if (window.cv && window.cv.getBuildInformation) resolve();
+        else {
+          const iv = setInterval(() => {
+            if (window.cv && window.cv.getBuildInformation) { clearInterval(iv); resolve(); }
+          }, 200);
+        }
+      });
+      await waitForCvInit();
+
+      requestAnimationFrame(tick);
+    }
+
+    function stopCamera(){
+      running = false;
+      btnStart.disabled = false;
+      btnStop.disabled = true;
+      statusEl.textContent = '停止';
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+    }
+
+    function tick(){
+      if (!running) return;
+
+      const now = performance.now();
+      frameCount++;
+      if (now - lastTime >= 1000) {
+        fpsEl.textContent = 'FPS: ' + Math.round((frameCount*1000) / (now - lastTime));
+        frameCount = 0;
+        lastTime = now;
+      }
+
+      const buffCtx = offscreen.getContext('2d');
+      buffCtx.drawImage(video, 0, 0, offscreen.width, offscreen.height);
+
+      try {
+        const src = cv.imread(offscreen);
+        const gray = new cv.Mat();
+        cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+
+        const blur = new cv.Mat();
+        const ksize = new cv.Size(5,5);
+        cv.GaussianBlur(gray, blur, ksize, 0);
+
+        const thresh = new cv.Mat();
+        cv.threshold(blur, thresh, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+
+        const contours = new cv.MatVector();
+        const hierarchy = new cv.Mat();
+        cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+        const display = src.clone();
+
+        const minArea = Number(minAreaInput.value);
+        const epsRatio = Number(epsRange.value) / 100.0;
+
+        for (let i = 0; i < contours.size(); i++) {
+          const cnt = contours.get(i);
+          const area = cv.contourArea(cnt, false);
+          if (area < minArea) {
+            cnt.delete();
+            continue;
+          }
+
+          const peri = cv.arcLength(cnt, true);
+          const approx = new cv.Mat();
+          cv.approxPolyDP(cnt, approx, epsRatio * peri, true);
+
+          // ★緑線は削除 → 四角形のときだけ赤で描画
+          if (approx.rows === 4 && approx.cols === 1) {
+            const pts = [];
+            for (let j = 0; j < 4; j++) {
+              const x = approx.intAt(j, 0);
+              const y = approx.intAt(j, 1);
+              pts.push({x, y});
+            }
+            for (let k = 0; k < 4; k++) {
+              const p1 = pts[k];
+              const p2 = pts[(k+1)%4];
+              cv.line(display, new cv.Point(p1.x, p1.y), new cv.Point(p2.x, p2.y), new cv.Scalar(255,0,0,255), 4);
+            }
+          }
+
+          approx.delete();
+          cnt.delete();
+        }
+
+        cv.imshow(viewCanvas, display);
+
+        display.delete();
+        gray.delete();
+        blur.delete();
+        thresh.delete();
+        contours.delete();
+        hierarchy.delete();
+        src.delete();
+      } catch (e) {
+        statusEl.textContent = '処理エラー: ' + e;
+        console.error(e);
+      }
+
+      requestAnimationFrame(tick);
+    }
+
+    window.addEventListener('beforeunload', () => {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+      }
+    });
+  })();
+  </script>
+</body>
+</html>
